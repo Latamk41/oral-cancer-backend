@@ -1,9 +1,15 @@
 ﻿import os
+import gc
+import torch
 from typing import Optional
 from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from huggingface_hub import hf_hub_download
+
+# Keep PyTorch CPU thread buffers minimal for 512 MB RAM limit
+torch.set_num_threads(1)
+torch.set_num_interop_threads(1)
 
 os.makedirs("model", exist_ok=True)
 for weight_file in ["best_lesion_unet_V9_pretrained.pth", "best_roi_classifier_v2.pth"]:
@@ -71,4 +77,5 @@ async def analyse(
         filename=file.filename or "image.jpg",
         patient_id=patient_id,
     )
+    gc.collect()
     return AnalysisResponse(**result)
