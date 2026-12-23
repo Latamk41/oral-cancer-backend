@@ -163,7 +163,6 @@ def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], 
     arr = (sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     base_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
-    # 2x TTA under inference_mode (zero autograd graph overhead)
     raw_probs = np.zeros(len(CLASS_NAMES), dtype=np.float32)
     with torch.inference_mode():
         for t in (base_t, torch.flip(base_t, dims=[3])):
@@ -174,7 +173,6 @@ def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], 
     cal_probs = cal_probs / cal_probs.sum()
     pred_idx = int(np.argmax(cal_probs))
 
-    # Class-activation map via forward_features (no expensive autograd graph)
     with torch.inference_mode():
         feats = clf_model.forward_features(base_t)
         head_w = clf_model.head.fc.weight[pred_idx].view(1, -1, 1, 1)
