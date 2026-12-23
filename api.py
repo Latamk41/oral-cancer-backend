@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from huggingface_hub import hf_hub_download
 
-# Keep PyTorch CPU thread buffers minimal for 512 MB RAM limit
+# Keep PyTorch CPU thread buffers minimal for Render's 512 MB RAM limit
 torch.set_num_threads(1)
 torch.set_num_interop_threads(1)
 
