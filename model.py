@@ -1,8 +1,8 @@
 ﻿# =============================================================================
-#  model.py  V9 Pretrained UNet ROI Localization + ConvNeXt-Tiny V2 (4-Class)
+#  model.py  V9 Pretrained UNet ROI Localization + ConvNeXt-Tiny V2 (Low-RAM)
 # =============================================================================
 
-import io, gc, base64, cv2
+import io, gc, ctypes, base64, cv2
 from pathlib import Path
 import numpy as np
 import torch
@@ -43,6 +43,14 @@ CLINICAL_DESC = {
     "Leukoplakia": "Oral leukoplakia detected with white mucosal patch on epithelial surface. Hyperkeratosis and possible dysplastic changes present. Pre-malignant condition with risk of transformation to OSCC. Biopsy strongly recommended.",
     "OSCC": "Oral squamous cell carcinoma detected. Malignant epithelial cells with irregular morphology and invasive growth pattern. Stromal infiltration observed. Immediate oncological review and staging required.",
 }
+
+
+def _release_ram():
+    gc.collect()
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
 
 
 def _apply_clahe_rgb(rgb: np.ndarray) -> np.ndarray:
@@ -88,16 +96,17 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
 
 def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
-    uckpt = torch.load(UNET_V9_PATH, map_location=DEVICE, weights_only=False)
+    uckpt = torch.load(UNET_V9_PATH, map_location=DEVICE, mmap=True, weights_only=False)
     unet_model = smp.Unet(
         encoder_name=uckpt.get("encoder_name", "timm-mobilenetv3_large_100"),
         encoder_weights=None,
         in_channels=3,
         classes=1,
     ).to(DEVICE)
-    unet_model.load_state_dict(uckpt["model_state_dict"])
+    unet_model.load_state_dict(uckpt["model_state_dict"], assign=True)
     unet_model.eval()
     del uckpt
+    _release_ram()
 
     orig_h, orig_w = clahe_rgb.shape[:2]
     scale = min(UNET_SIZE / orig_w, UNET_SIZE / orig_h)
@@ -113,13 +122,13 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     arr = (canvas.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     tensor = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
-    with torch.no_grad():
+    with torch.inference_mode():
         p1 = torch.sigmoid(unet_model(tensor))
         p2 = torch.flip(torch.sigmoid(unet_model(torch.flip(tensor, dims=[3]))), dims=[3])
         probs = (0.5 * (p1 + p2)).squeeze().cpu().numpy()
 
     del unet_model, tensor, p1, p2
-    gc.collect()
+    _release_ram()
 
     unpadded = probs[top : top + new_h, left : left + new_w]
     full_prob = cv2.resize(unpadded, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
@@ -139,53 +148,44 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
 
 
 def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], box: tuple[int, int, int, int]):
-    cckpt = torch.load(CLF_V2_PATH, map_location=DEVICE, weights_only=False)
+    cckpt = torch.load(CLF_V2_PATH, map_location=DEVICE, mmap=True, weights_only=False)
     clf_model = timm.create_model(
         cckpt.get("model_name", "convnext_tiny.fb_in22k_ft_in1k"),
         pretrained=False,
         num_classes=len(CLASS_NAMES),
     ).to(DEVICE)
-    clf_model.load_state_dict(cckpt["model_state_dict"])
+    clf_model.load_state_dict(cckpt["model_state_dict"], assign=True)
     clf_model.eval()
     del cckpt
+    _release_ram()
 
     sq = _resize_pad_square(roi_rgb, IMG_SIZE)
     arr = (sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     base_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
-    # Sequential 4x TTA inference to keep peak RAM minimal
-    tta_inputs = [
-        base_t,
-        torch.flip(base_t, dims=[3]),
-        torch.roll(base_t, shifts=2, dims=2),
-        torch.roll(base_t, shifts=-2, dims=2),
-    ]
+    # 2x TTA under inference_mode (zero autograd graph overhead)
     raw_probs = np.zeros(len(CLASS_NAMES), dtype=np.float32)
-    with torch.no_grad():
-        for t in tta_inputs:
+    with torch.inference_mode():
+        for t in (base_t, torch.flip(base_t, dims=[3])):
             raw_probs += torch.softmax(clf_model(t), dim=1).squeeze(0).cpu().numpy()
-    raw_probs /= len(tta_inputs)
+    raw_probs *= 0.5
 
     cal_probs = raw_probs * CLASS_CALIBRATION
     cal_probs = cal_probs / cal_probs.sum()
     pred_idx = int(np.argmax(cal_probs))
 
-    # GradCAM on single ROI tensor
-    clf_model.zero_grad()
-    inp = base_t.clone().requires_grad_(True)
-    feats = clf_model.forward_features(inp)
-    logits = clf_model.forward_head(feats)
-    score = logits[0, pred_idx]
-    grads = torch.autograd.grad(score, feats)[0]
+    # Class-activation map via forward_features (no expensive autograd graph)
+    with torch.inference_mode():
+        feats = clf_model.forward_features(base_t)
+        head_w = clf_model.head.fc.weight[pred_idx].view(1, -1, 1, 1)
+        cam = F.relu((feats * head_w).sum(1)).squeeze().cpu().numpy()
 
-    weights = F.relu(grads).mean(dim=(2, 3), keepdim=True)
-    cam = F.relu((weights * feats.detach()).sum(1)).squeeze().cpu().numpy()
     cam -= cam.min()
     if cam.max() > 0:
         cam /= cam.max()
 
-    del clf_model, inp, feats, logits, grads, base_t, tta_inputs
-    gc.collect()
+    del clf_model, feats, head_w, base_t
+    _release_ram()
 
     orig_w, orig_h = full_size
     x1, y1, x2, y2 = box
@@ -226,11 +226,9 @@ def predict(image_bytes: bytes) -> dict:
     orig_rgb = np.asarray(pil, dtype=np.uint8)
     clahe_rgb = _apply_clahe_rgb(orig_rgb)
 
-    # Stage 1: Load V9 UNet, segment lesion ROI, then free UNet from RAM
     binary_mask, max_lesion_prob = _segment_lesion(clahe_rgb)
     roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.28)
 
-    # Stage 2: Load ConvNeXt-Tiny V2, classify + GradCAM, then free from RAM
     heatmap, pred_idx, probs = _classify_roi_with_gradcam(roi_rgb, pil.size, box)
     pred_class = CLASS_NAMES[pred_idx]
     confidence = float(probs[pred_idx]) * 100.0
