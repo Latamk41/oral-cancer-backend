@@ -1,27 +1,11 @@
 ﻿import os
 import gc
-import torch
 from typing import Optional
 from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from huggingface_hub import hf_hub_download
 
-# Keep PyTorch CPU thread buffers minimal for Render's 512 MB RAM limit
-torch.set_num_threads(1)
-torch.set_num_interop_threads(1)
-
-os.makedirs("model", exist_ok=True)
-for weight_file in ["best_lesion_unet_V9_pretrained.pth", "best_roi_classifier_v2.pth"]:
-    target = os.path.join("model", weight_file)
-    if not os.path.exists(target):
-        hf_hub_download(
-            repo_id="LataMK/oral-cancer-weights",
-            filename=weight_file,
-            local_dir="model",
-        )
-
-app = FastAPI(title="Oral Cancer Detection API", version="2.1.0")
+app = FastAPI(title="Oral Cancer Detection API", version="2.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -60,7 +44,7 @@ def health():
     return {
         "status":  "ok",
         "classes": ["Benign", "Leukoplakia", "Normal", "OSCC"],
-        "model":   "DenseNet169 + V9 U-Net Lesion Segmentation",
+        "model":   "ConvNeXt-Tiny V2 + V9 U-Net Lesion Segmentation",
     }
 
 
@@ -69,6 +53,18 @@ async def analyse(
     file:       UploadFile = File(...),
     patient_id: str        = Form(default="P001"),
 ):
+    from huggingface_hub import hf_hub_download
+
+    os.makedirs("model", exist_ok=True)
+    for weight_file in ["best_lesion_unet_V9_pretrained.pth", "best_roi_classifier_v2.pth"]:
+        target = os.path.join("model", weight_file)
+        if not os.path.exists(target):
+            hf_hub_download(
+                repo_id="LataMK/oral-cancer-weights",
+                filename=weight_file,
+                local_dir="model",
+            )
+
     from workflow import run_pipeline
 
     image_bytes = await file.read()
