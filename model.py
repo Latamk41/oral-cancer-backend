@@ -1,0 +1,257 @@
+﻿# =============================================================================
+#  model.py  V9 Pretrained UNet ROI Localization + ConvNeXt-Tiny V2 (4-Class)
+# =============================================================================
+
+import io, base64, cv2
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+import timm
+import segmentation_models_pytorch as smp
+
+CLF_V2_PATH = Path(
+    Path(__file__).resolve().parent / "model" / "best_roi_classifier_v2.pth"
+)
+UNET_V9_PATH = Path(
+    Path(__file__).resolve().parent / "model" / "best_lesion_unet_V9_pretrained.pth"
+)
+
+DEVICE = "cpu"
+IMG_SIZE = 224
+UNET_SIZE = 320
+UNET_THRESHOLD = 0.56
+
+IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
+IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
+
+CLASS_NAMES = ["Benign", "Leukoplakia", "Normal", "OSCC"]
+
+# Calibrated class multipliers to boost OSCC & Leukoplakia sensitivity
+CLASS_CALIBRATION = np.array([1.0, 1.45, 1.0, 2.10], dtype=np.float32)
+
+RISK_CONFIG = {
+    "Normal":      {"score": 1, "level": "LOW",    "urgency": "Routine follow-up in 12 months."},
+    "Benign":      {"score": 3, "level": "LOW",    "urgency": "Monitor every 6 months. No immediate intervention."},
+    "Leukoplakia": {"score": 6, "level": "MEDIUM", "urgency": "Biopsy recommended within 4-6 weeks. Refer to oral surgeon."},
+    "OSCC":        {"score": 9, "level": "HIGH",   "urgency": "Urgent referral to oncologist. Do not delay treatment."},
+}
+
+CLINICAL_DESC = {
+    "Normal": "Oral tissue appears healthy with normal mucosal architecture. No signs of dysplasia or malignancy detected. Regular surface morphology with intact epithelial barrier.",
+    "Benign": "Benign oral lesion detected. Non-malignant tissue changes observed with no invasive growth pattern. Regular monitoring advised to track any changes.",
+    "Leukoplakia": "Oral leukoplakia detected with white mucosal patch on epithelial surface. Hyperkeratosis and possible dysplastic changes present. Pre-malignant condition with risk of transformation to OSCC. Biopsy strongly recommended.",
+    "OSCC": "Oral squamous cell carcinoma detected. Malignant epithelial cells with irregular morphology and invasive growth pattern. Stromal infiltration observed. Immediate oncological review and staging required.",
+}
+
+
+def _apply_clahe_rgb(rgb: np.ndarray) -> np.ndarray:
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    l, a, b = cv2.split(lab)
+    l = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(l)
+    return cv2.cvtColor(cv2.merge([l, a, b]), cv2.COLOR_LAB2RGB)
+
+
+def _resize_pad_square(rgb: np.ndarray, size: int) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    scale = min(size / w, size / h)
+    nw = max(1, min(size, round(w * scale)))
+    nh = max(1, min(size, round(h * scale)))
+    resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+
+    canvas = np.zeros((size, size, 3), dtype=np.uint8)
+    top = (size - nh) // 2
+    left = (size - nw) // 2
+    canvas[top : top + nh, left : left + nw] = resized
+    return canvas
+
+
+def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.28) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    h, w = rgb.shape[:2]
+    ys, xs = np.where(binary_mask > 0)
+    if len(xs) < 25 or len(ys) < 25:
+        dx, dy = int(0.10 * w), int(0.10 * h)
+        box = (dx, dy, w - dx, h - dy)
+        return rgb[dy : h - dy, dx : w - dx], box
+
+    x1, x2 = int(xs.min()), int(xs.max())
+    y1, y2 = int(ys.min()), int(ys.max())
+    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
+    nx1 = max(0, int(round(x1 - margin * bw)))
+    ny1 = max(0, int(round(y1 - margin * bh)))
+    nx2 = min(w, int(round(x2 + margin * bw)))
+    ny2 = min(h, int(round(y2 + margin * bh)))
+
+    if (nx2 - nx1) < 32 or (ny2 - ny1) < 32:
+        return rgb, (0, 0, w, h)
+    return rgb[ny1:ny2, nx1:nx2], (nx1, ny1, nx2, ny2)
+
+
+print(f" Loading V9 Pretrained UNet from {UNET_V9_PATH} ...")
+_uckpt = torch.load(UNET_V9_PATH, map_location=DEVICE)
+_unet_model = smp.Unet(
+    encoder_name=_uckpt.get("encoder_name", "timm-mobilenetv3_large_100"),
+    encoder_weights=None,
+    in_channels=3,
+    classes=1,
+).to(DEVICE)
+_unet_model.load_state_dict(_uckpt["model_state_dict"])
+_unet_model.eval()
+print("   V9 Pretrained UNet loaded")
+
+print(f" Loading ConvNeXt-Tiny V2 ROI Classifier from {CLF_V2_PATH} ...")
+_cckpt = torch.load(CLF_V2_PATH, map_location=DEVICE)
+_clf_model = timm.create_model(
+    _cckpt.get("model_name", "convnext_tiny.fb_in22k_ft_in1k"),
+    pretrained=False,
+    num_classes=len(CLASS_NAMES),
+).to(DEVICE)
+_clf_model.load_state_dict(_cckpt["model_state_dict"])
+_clf_model.eval()
+print("   ConvNeXt-Tiny V2 ROI Classifier loaded\n")
+
+
+def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
+    orig_h, orig_w = clahe_rgb.shape[:2]
+    scale = min(UNET_SIZE / orig_w, UNET_SIZE / orig_h)
+    new_w = max(1, min(UNET_SIZE, round(orig_w * scale)))
+    new_h = max(1, min(UNET_SIZE, round(orig_h * scale)))
+
+    resized = cv2.resize(clahe_rgb, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+    left = (UNET_SIZE - new_w) // 2
+    top = (UNET_SIZE - new_h) // 2
+
+    canvas = np.zeros((UNET_SIZE, UNET_SIZE, 3), dtype=np.uint8)
+    canvas[top : top + new_h, left : left + new_w] = resized
+    arr = (canvas.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+    tensor = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
+
+    with torch.no_grad():
+        p1 = torch.sigmoid(_unet_model(tensor))
+        p2 = torch.flip(torch.sigmoid(_unet_model(torch.flip(tensor, dims=[3]))), dims=[3])
+        probs = (0.5 * (p1 + p2)).squeeze().cpu().numpy()
+
+    unpadded = probs[top : top + new_h, left : left + new_w]
+    full_prob = cv2.resize(unpadded, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+    binary_mask = (full_prob >= UNET_THRESHOLD).astype(np.uint8)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
+    binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, kernel)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
+    min_pixels = int(0.005 * orig_w * orig_h)
+    cleaned = np.zeros_like(binary_mask)
+    for lbl in range(1, num_labels):
+        if stats[lbl, cv2.CC_STAT_AREA] >= min_pixels:
+            cleaned[labels == lbl] = 1
+    return cleaned, float(full_prob.max())
+
+
+def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], box: tuple[int, int, int, int]):
+    sq = _resize_pad_square(roi_rgb, IMG_SIZE)
+    arr = (sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+    base_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
+
+    # 4x TTA inference
+    with torch.no_grad():
+        batch = torch.cat([
+            base_t,
+            torch.flip(base_t, dims=[3]),
+            torch.roll(base_t, shifts=2, dims=2),
+            torch.roll(base_t, shifts=-2, dims=2),
+        ], dim=0)
+        raw_probs = torch.softmax(_clf_model(batch), dim=1).mean(dim=0).cpu().numpy()
+
+    cal_probs = raw_probs * CLASS_CALIBRATION
+    cal_probs = cal_probs / cal_probs.sum()
+    pred_idx = int(np.argmax(cal_probs))
+
+    # Feature-activation heatmap on the ROI projected back to full image coordinates
+    _clf_model.zero_grad()
+    inp = base_t.clone().requires_grad_(True)
+    feats = _clf_model.forward_features(inp)
+    logits = _clf_model.forward_head(feats)
+    score = logits[0, pred_idx]
+    grads = torch.autograd.grad(score, feats)[0]
+
+    weights = F.relu(grads).mean(dim=(2, 3), keepdim=True)
+    cam = F.relu((weights * feats.detach()).sum(1)).squeeze().cpu().numpy()
+    cam -= cam.min()
+    if cam.max() > 0:
+        cam /= cam.max()
+
+    orig_w, orig_h = full_size
+    x1, y1, x2, y2 = box
+    roi_cam = cv2.resize(cam, (max(1, x2 - x1), max(1, y2 - y1)), interpolation=cv2.INTER_CUBIC)
+    full_heatmap = np.zeros((orig_h, orig_w), dtype=np.float32)
+    full_heatmap[y1:y2, x1:x2] = np.clip(roi_cam, 0.0, 1.0)
+    return full_heatmap, pred_idx, cal_probs
+
+
+def _encode_overlay(orig_rgb: np.ndarray, heatmap: np.ndarray, binary_mask: np.ndarray) -> tuple[str, str]:
+    img_np = orig_rgb.astype(np.float32)
+
+    # GradCAM overlay
+    hm_rgb = cv2.cvtColor(
+        cv2.applyColorMap(np.uint8(255 * heatmap), cv2.COLORMAP_JET),
+        cv2.COLOR_BGR2RGB,
+    ).astype(np.float32)
+    mask = np.clip((heatmap - 0.35) / 0.65, 0.0, 1.0)[..., None]
+    gcam_ov = ((1.0 - 0.50 * mask) * img_np + (0.50 * mask) * hm_rgb).astype(np.uint8)
+    hot = (heatmap >= 0.60).astype(np.uint8) * 255
+    c_hot, _ = cv2.findContours(hot, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(gcam_ov, c_hot, -1, (255, 255, 0), 2)
+    _, buf_g = cv2.imencode(".jpg", cv2.cvtColor(gcam_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    # Segmentation overlay
+    tint = np.zeros_like(img_np)
+    tint[:, :, 0] = 255.0
+    tint[:, :, 1] = 60.0
+    m3 = binary_mask[..., None].astype(np.float32)
+    seg_ov = ((1.0 - 0.38 * m3) * img_np + (0.38 * m3) * tint).astype(np.uint8)
+    c_seg, _ = cv2.findContours(binary_mask * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(seg_ov, c_seg, -1, (0, 229, 255), 2)
+    _, buf_s = cv2.imencode(".jpg", cv2.cvtColor(seg_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    return base64.b64encode(buf_g.tobytes()).decode("utf-8"), base64.b64encode(buf_s.tobytes()).decode("utf-8")
+
+
+def predict(image_bytes: bytes) -> dict:
+    pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    orig_rgb = np.asarray(pil, dtype=np.uint8)
+    clahe_rgb = _apply_clahe_rgb(orig_rgb)
+
+    # Stage 1: V9 Pretrained UNet segments lesion ROI
+    binary_mask, max_lesion_prob = _segment_lesion(clahe_rgb)
+    roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.28)
+
+    # Stage 2: ConvNeXt-Tiny V2 classifies the detected lesion ROI with 4x TTA
+    heatmap, pred_idx, probs = _classify_roi_with_gradcam(roi_rgb, pil.size, box)
+    pred_class = CLASS_NAMES[pred_idx]
+    confidence = float(probs[pred_idx]) * 100.0
+
+    # Gate out false lesion outlines if tissue is confidently Normal
+    if pred_class == "Normal" and confidence >= 75.0 and max_lesion_prob < 0.72:
+        binary_mask = np.zeros_like(binary_mask)
+
+    lesion_area_pct = round(float(binary_mask.mean() * 100.0), 2)
+    gcam_b64, seg_b64 = _encode_overlay(orig_rgb, heatmap, binary_mask)
+    risk = RISK_CONFIG[pred_class]
+
+    return {
+        "predicted_class":      pred_class,
+        "confidence":           round(confidence, 2),
+        "probabilities":        {c: round(float(probs[i]) * 100, 2)
+                                 for i, c in enumerate(CLASS_NAMES)},
+        "gradcam_b64":          gcam_b64,
+        "segmentation_b64":     seg_b64,
+        "lesion_area_pct":      lesion_area_pct,
+        "risk_score":           risk["score"],
+        "risk_level":           risk["level"],
+        "recommendation":       risk["urgency"],
+        "clinical_description": CLINICAL_DESC[pred_class],
+    }
+
