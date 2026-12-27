@@ -221,6 +221,10 @@ def _encode_overlay(orig_rgb: np.ndarray, heatmap: np.ndarray, binary_mask: np.n
 
 def predict(image_bytes: bytes) -> dict:
     pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+    max_side = 640
+    if max(pil.size) > max_side:
+        scale = max_side / max(pil.size)
+        pil = pil.resize((max(1, round(pil.width * scale)), max(1, round(pil.height * scale))), Image.Resampling.BILINEAR)
     orig_rgb = np.asarray(pil, dtype=np.uint8)
     clahe_rgb = _apply_clahe_rgb(orig_rgb)
 
@@ -251,3 +255,4 @@ def predict(image_bytes: bytes) -> dict:
         "recommendation":       risk["urgency"],
         "clinical_description": CLINICAL_DESC[pred_class],
     }
+
