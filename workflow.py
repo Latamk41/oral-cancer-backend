@@ -248,3 +248,4 @@ def run_pipeline(image_bytes: bytes,
         "error":                result.get("error"),
     }
 
+

@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-#  model.py  V9 Pretrained UNet ROI Localization + ConvNeXt-Tiny V2 (Low-RAM)
+#  model.py  V9 Pretrained UNet ROI Localization + ConvNeXt-Tiny V2 (Universal)
 # =============================================================================
 
 import io, gc, ctypes, base64, cv2
@@ -8,7 +8,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageOps
 import timm
 import segmentation_models_pytorch as smp
 
@@ -22,6 +22,7 @@ UNET_V9_PATH = Path(
 DEVICE = "cpu"
 IMG_SIZE = 224
 UNET_SIZE = 320
+MAX_INPUT_SIDE = 512
 UNET_THRESHOLD = 0.56
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -51,6 +52,19 @@ def _release_ram():
         ctypes.CDLL("libc.so.6").malloc_trim(0)
     except Exception:
         pass
+
+
+def _load_normalized_rgb(image_bytes: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(image_bytes)) as raw_pil:
+        pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
+        w, h = pil.size
+        if max(w, h) > MAX_INPUT_SIDE:
+            scale = MAX_INPUT_SIDE / max(w, h)
+            pil = pil.resize(
+                (max(1, round(w * scale)), max(1, round(h * scale))),
+                Image.Resampling.BILINEAR,
+            )
+        return np.asarray(pil, dtype=np.uint8)
 
 
 def _apply_clahe_rgb(rgb: np.ndarray) -> np.ndarray:
@@ -127,12 +141,14 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
         p2 = torch.flip(torch.sigmoid(unet_model(torch.flip(tensor, dims=[3]))), dims=[3])
         probs = (0.5 * (p1 + p2)).squeeze().cpu().numpy()
 
-    del unet_model, tensor, p1, p2
+    del unet_model, tensor, p1, p2, arr, canvas, resized
     _release_ram()
 
     unpadded = probs[top : top + new_h, left : left + new_w]
     full_prob = cv2.resize(unpadded, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
+    max_prob = float(full_prob.max())
     binary_mask = (full_prob >= UNET_THRESHOLD).astype(np.uint8)
+    del probs, unpadded, full_prob
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
@@ -144,7 +160,7 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     for lbl in range(1, num_labels):
         if stats[lbl, cv2.CC_STAT_AREA] >= min_pixels:
             cleaned[labels == lbl] = 1
-    return cleaned, float(full_prob.max())
+    return cleaned, max_prob
 
 
 def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], box: tuple[int, int, int, int]):
@@ -182,7 +198,7 @@ def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], 
     if cam.max() > 0:
         cam /= cam.max()
 
-    del clf_model, feats, head_w, base_t
+    del clf_model, feats, head_w, base_t, arr, sq
     _release_ram()
 
     orig_w, orig_h = full_size
@@ -205,7 +221,9 @@ def _encode_overlay(orig_rgb: np.ndarray, heatmap: np.ndarray, binary_mask: np.n
     hot = (heatmap >= 0.60).astype(np.uint8) * 255
     c_hot, _ = cv2.findContours(hot, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(gcam_ov, c_hot, -1, (255, 255, 0), 2)
-    _, buf_g = cv2.imencode(".jpg", cv2.cvtColor(gcam_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    _, buf_g = cv2.imencode(".jpg", cv2.cvtColor(gcam_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    gcam_b64 = base64.b64encode(buf_g.tobytes()).decode("utf-8")
+    del hm_rgb, mask, gcam_ov, hot, buf_g
 
     tint = np.zeros_like(img_np)
     tint[:, :, 0] = 255.0
@@ -214,24 +232,25 @@ def _encode_overlay(orig_rgb: np.ndarray, heatmap: np.ndarray, binary_mask: np.n
     seg_ov = ((1.0 - 0.38 * m3) * img_np + (0.38 * m3) * tint).astype(np.uint8)
     c_seg, _ = cv2.findContours(binary_mask * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     cv2.drawContours(seg_ov, c_seg, -1, (0, 229, 255), 2)
-    _, buf_s = cv2.imencode(".jpg", cv2.cvtColor(seg_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    _, buf_s = cv2.imencode(".jpg", cv2.cvtColor(seg_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+    seg_b64 = base64.b64encode(buf_s.tobytes()).decode("utf-8")
+    del tint, m3, seg_ov, buf_s, img_np
 
-    return base64.b64encode(buf_g.tobytes()).decode("utf-8"), base64.b64encode(buf_s.tobytes()).decode("utf-8")
+    return gcam_b64, seg_b64
 
 
 def predict(image_bytes: bytes) -> dict:
-    pil = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    max_side = 640
-    if max(pil.size) > max_side:
-        scale = max_side / max(pil.size)
-        pil = pil.resize((max(1, round(pil.width * scale)), max(1, round(pil.height * scale))), Image.Resampling.BILINEAR)
-    orig_rgb = np.asarray(pil, dtype=np.uint8)
+    orig_rgb = _load_normalized_rgb(image_bytes)
+    orig_h, orig_w = orig_rgb.shape[:2]
     clahe_rgb = _apply_clahe_rgb(orig_rgb)
 
     binary_mask, max_lesion_prob = _segment_lesion(clahe_rgb)
     roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.28)
+    del clahe_rgb
+    _release_ram()
 
-    heatmap, pred_idx, probs = _classify_roi_with_gradcam(roi_rgb, pil.size, box)
+    heatmap, pred_idx, probs = _classify_roi_with_gradcam(roi_rgb, (orig_w, orig_h), box)
+    del roi_rgb
     pred_class = CLASS_NAMES[pred_idx]
     confidence = float(probs[pred_idx]) * 100.0
 
@@ -240,6 +259,9 @@ def predict(image_bytes: bytes) -> dict:
 
     lesion_area_pct = round(float(binary_mask.mean() * 100.0), 2)
     gcam_b64, seg_b64 = _encode_overlay(orig_rgb, heatmap, binary_mask)
+    del orig_rgb, heatmap, binary_mask
+    _release_ram()
+
     risk = RISK_CONFIG[pred_class]
 
     return {
@@ -255,4 +277,3 @@ def predict(image_bytes: bytes) -> dict:
         "recommendation":       risk["urgency"],
         "clinical_description": CLINICAL_DESC[pred_class],
     }
-
