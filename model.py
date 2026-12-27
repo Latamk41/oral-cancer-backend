@@ -23,7 +23,7 @@ IMG_SIZE = 224
 UNET_SIZE = 320
 MAX_INPUT_SIDE = 512
 UNET_THRESHOLD = 0.56
-VIDEO_SAMPLE_FRAMES = 5
+VIDEO_SAMPLE_FRAMES = 7
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -190,6 +190,8 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     full_prob = cv2.resize(unpadded, (orig_w, orig_h), interpolation=cv2.INTER_LINEAR)
     max_prob = float(full_prob.max())
     binary_mask = (full_prob >= UNET_THRESHOLD).astype(np.uint8)
+    if binary_mask.sum() == 0 and max_prob >= 0.28:
+        binary_mask = (full_prob >= 0.32).astype(np.uint8)
     del probs, unpadded, full_prob
 
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
@@ -330,13 +332,18 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
 
     frames = _extract_video_frames(file_bytes, max_frames=VIDEO_SAMPLE_FRAMES)
     best_res = None
-    best_key = (-1, -1.0)
-    for frame in frames:
+    best_key = (-1, -1, -1.0)
+    for idx, frame in enumerate(frames):
+        # Skip the very first wide intro frame when later zoomed frames are available
+        if idx == 0 and len(frames) > 2:
+            continue
         res = _predict_rgb(frame)
-        key = (RISK_PRIORITY.get(res["predicted_class"], 0), res["confidence"])
+        has_mask = 1 if res["lesion_area_pct"] > 0.2 else 0
+        key = (has_mask, RISK_PRIORITY.get(res["predicted_class"], 0), res["confidence"])
         if key > best_key:
             best_key = key
             best_res = res
     del frames
     _release_ram()
     return best_res
+
