@@ -5,7 +5,7 @@ from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Oral Cancer Detection API", version="2.2.0")
+app = FastAPI(title="Oral Cancer Detection API", version="2.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -13,6 +13,8 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+VIDEO_EXTS = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".mpeg", ".mpg"}
 
 
 class AnalysisResponse(BaseModel):
@@ -36,7 +38,7 @@ class AnalysisResponse(BaseModel):
 
 @app.get("/")
 def root():
-    return {"message": "Oral Cancer Detection API running on Render"}
+    return {"message": "Oral Cancer Detection API running on Render (Images + Video)"}
 
 
 @app.get("/health")
@@ -44,7 +46,7 @@ def health():
     return {
         "status":  "ok",
         "classes": ["Benign", "Leukoplakia", "Normal", "OSCC"],
-        "model":   "ConvNeXt-Tiny V2 + V9 U-Net Lesion Segmentation",
+        "model":   "ConvNeXt-Tiny V2 + V9 U-Net Lesion Segmentation (Image & Video)",
     }
 
 
@@ -65,13 +67,36 @@ async def analyse(
                 local_dir="model",
             )
 
-    from workflow import run_pipeline
+    import model as mdl
+    import workflow as wf
 
-    image_bytes = await file.read()
-    result = run_pipeline(
-        image_bytes=image_bytes,
-        filename=file.filename or "image.jpg",
-        patient_id=patient_id,
-    )
+    raw_bytes = await file.read()
+    fname = file.filename or "upload.jpg"
+    ext = os.path.splitext(fname)[1].lower()
+    ctype = (file.content_type or "").lower()
+    is_video = ctype.startswith("video/") or ext in VIDEO_EXTS
+
+    if is_video:
+        pred = mdl.predict(raw_bytes, is_video=True)
+        # Convert sampled keyframe overlay back into image bytes for LangGraph report node
+        import base64
+        keyframe_bytes = base64.b64decode(pred["segmentation_b64"])
+        orig_predict = mdl.predict
+        mdl.predict = lambda _: pred
+        try:
+            result = wf.run_pipeline(
+                image_bytes=keyframe_bytes,
+                filename=fname,
+                patient_id=patient_id,
+            )
+        finally:
+            mdl.predict = orig_predict
+    else:
+        result = wf.run_pipeline(
+            image_bytes=raw_bytes,
+            filename=fname,
+            patient_id=patient_id,
+        )
+
     gc.collect()
     return AnalysisResponse(**result)

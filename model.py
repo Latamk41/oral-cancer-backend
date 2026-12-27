@@ -1,12 +1,11 @@
 ﻿# =============================================================================
-#  model.py  V9 Pretrained UNet ROI Localization + ConvNeXt-Tiny V2 (Universal)
+#  model.py  V9 Pretrained UNet + ConvNeXt-Tiny V2 (All Images & Videos)
 # =============================================================================
 
-import io, gc, ctypes, base64, cv2
+import io, os, gc, ctypes, base64, tempfile, cv2
 from pathlib import Path
 import numpy as np
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image, ImageOps
 import timm
@@ -24,12 +23,14 @@ IMG_SIZE = 224
 UNET_SIZE = 320
 MAX_INPUT_SIDE = 512
 UNET_THRESHOLD = 0.56
+VIDEO_SAMPLE_FRAMES = 5
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 CLASS_NAMES = ["Benign", "Leukoplakia", "Normal", "OSCC"]
 CLASS_CALIBRATION = np.array([1.0, 1.45, 1.0, 2.10], dtype=np.float32)
+RISK_PRIORITY = {"OSCC": 4, "Leukoplakia": 3, "Benign": 2, "Normal": 1}
 
 RISK_CONFIG = {
     "Normal":      {"score": 1, "level": "LOW",    "urgency": "Routine follow-up in 12 months."},
@@ -54,17 +55,58 @@ def _release_ram():
         pass
 
 
+def _resize_max_side_rgb(rgb: np.ndarray, max_side: int = MAX_INPUT_SIDE) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    if max(w, h) > max_side:
+        scale = max_side / max(w, h)
+        rgb = cv2.resize(
+            rgb,
+            (max(1, round(w * scale)), max(1, round(h * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+    return rgb
+
+
 def _load_normalized_rgb(image_bytes: bytes) -> np.ndarray:
     with Image.open(io.BytesIO(image_bytes)) as raw_pil:
         pil = ImageOps.exif_transpose(raw_pil).convert("RGB")
-        w, h = pil.size
-        if max(w, h) > MAX_INPUT_SIDE:
-            scale = MAX_INPUT_SIDE / max(w, h)
-            pil = pil.resize(
-                (max(1, round(w * scale)), max(1, round(h * scale))),
-                Image.Resampling.BILINEAR,
-            )
-        return np.asarray(pil, dtype=np.uint8)
+        return _resize_max_side_rgb(np.asarray(pil, dtype=np.uint8))
+
+
+def _extract_video_frames(video_bytes: bytes, max_frames: int = VIDEO_SAMPLE_FRAMES) -> list[np.ndarray]:
+    fd, tmp_path = tempfile.mkstemp(suffix=".mp4")
+    frames = []
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(video_bytes)
+        cap = cv2.VideoCapture(tmp_path)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        if total > 0:
+            indices = np.linspace(0, max(0, total - 1), num=min(max_frames, total), dtype=int)
+            for idx in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+                ok, bgr = cap.read()
+                if ok and bgr is not None:
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    frames.append(_resize_max_side_rgb(rgb))
+        else:
+            step = 10
+            i = 0
+            while len(frames) < max_frames:
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    break
+                if i % step == 0:
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    frames.append(_resize_max_side_rgb(rgb))
+                i += 1
+        cap.release()
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+    if not frames:
+        raise ValueError("Could not decode any valid frames from uploaded video.")
+    return frames
 
 
 def _apply_clahe_rgb(rgb: np.ndarray) -> np.ndarray:
@@ -239,8 +281,7 @@ def _encode_overlay(orig_rgb: np.ndarray, heatmap: np.ndarray, binary_mask: np.n
     return gcam_b64, seg_b64
 
 
-def predict(image_bytes: bytes) -> dict:
-    orig_rgb = _load_normalized_rgb(image_bytes)
+def _predict_rgb(orig_rgb: np.ndarray) -> dict:
     orig_h, orig_w = orig_rgb.shape[:2]
     clahe_rgb = _apply_clahe_rgb(orig_rgb)
 
@@ -259,7 +300,7 @@ def predict(image_bytes: bytes) -> dict:
 
     lesion_area_pct = round(float(binary_mask.mean() * 100.0), 2)
     gcam_b64, seg_b64 = _encode_overlay(orig_rgb, heatmap, binary_mask)
-    del orig_rgb, heatmap, binary_mask
+    del heatmap, binary_mask
     _release_ram()
 
     risk = RISK_CONFIG[pred_class]
@@ -277,3 +318,25 @@ def predict(image_bytes: bytes) -> dict:
         "recommendation":       risk["urgency"],
         "clinical_description": CLINICAL_DESC[pred_class],
     }
+
+
+def predict(file_bytes: bytes, is_video: bool = False) -> dict:
+    if not is_video:
+        orig_rgb = _load_normalized_rgb(file_bytes)
+        res = _predict_rgb(orig_rgb)
+        del orig_rgb
+        _release_ram()
+        return res
+
+    frames = _extract_video_frames(file_bytes, max_frames=VIDEO_SAMPLE_FRAMES)
+    best_res = None
+    best_key = (-1, -1.0)
+    for frame in frames:
+        res = _predict_rgb(frame)
+        key = (RISK_PRIORITY.get(res["predicted_class"], 0), res["confidence"])
+        if key > best_key:
+            best_key = key
+            best_res = res
+    del frames
+    _release_ram()
+    return best_res
