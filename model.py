@@ -198,11 +198,14 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_OPEN, kernel)
     binary_mask = cv2.morphologyEx(binary_mask, cv2.MORPH_CLOSE, kernel)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
-    min_pixels = int(0.005 * orig_w * orig_h)
+    num_labels, labels, stats, centroids = cv2.connectedComponentsWithStats(binary_mask, connectivity=8)
+    min_pixels = int(0.008 * orig_w * orig_h)
     cleaned = np.zeros_like(binary_mask)
     for lbl in range(1, num_labels):
-        if stats[lbl, cv2.CC_STAT_AREA] >= min_pixels:
+        area = stats[lbl, cv2.CC_STAT_AREA]
+        cx, cy = centroids[lbl]
+        in_oral_center = (0.18 * orig_w <= cx <= 0.82 * orig_w) and (0.12 * orig_h <= cy <= 0.78 * orig_h)
+        if area >= min_pixels and in_oral_center:
             cleaned[labels == lbl] = 1
     return cleaned, max_prob
 
@@ -223,15 +226,23 @@ def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], 
     arr = (sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     base_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
-    raw_probs = np.zeros(len(CLASS_NAMES), dtype=np.float32)
+    # Tight 88% inner crop focusing directly on lesion texture
+    m = int(IMG_SIZE * 0.06)
+    zoom_sq = cv2.resize(sq[m:IMG_SIZE-m, m:IMG_SIZE-m], (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_LINEAR)
+    z_arr = (zoom_sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
+    zoom_t = torch.from_numpy(z_arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
+
+    logits_sum = torch.zeros(len(CLASS_NAMES), dtype=torch.float32)
     with torch.inference_mode():
-        for t in (base_t, torch.flip(base_t, dims=[3])):
-            raw_probs += torch.softmax(clf_model(t), dim=1).squeeze(0).cpu().numpy()
-    raw_probs *= 0.5
+        for t in (base_t, torch.flip(base_t, dims=[3]), zoom_t, torch.flip(zoom_t, dims=[3])):
+            logits_sum += clf_model(t).squeeze(0).cpu()
+    avg_logits = (logits_sum / 4.0) / 0.65
+    raw_probs = torch.softmax(avg_logits, dim=0).numpy()
 
     cal_probs = raw_probs * CLASS_CALIBRATION
     cal_probs = cal_probs / cal_probs.sum()
     pred_idx = int(np.argmax(cal_probs))
+    del zoom_sq, z_arr, zoom_t
 
     with torch.inference_mode():
         feats = clf_model.forward_features(base_t)
@@ -346,4 +357,5 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames
     _release_ram()
     return best_res
+
 
