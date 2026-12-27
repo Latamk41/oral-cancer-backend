@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-#  workflow.py  LangGraph Pipeline (DenseNet169 + GradCAM + V8 U-Net)
+#  workflow.py  LangGraph Pipeline (ConvNeXt-Tiny V2 + GradCAM + V9 U-Net)
 # =============================================================================
 
 import io
@@ -89,7 +89,7 @@ def node_report_high(state: State) -> dict:
         "Leukoplakia": (
             "\n\nDetailed Findings: Epithelial dysplasia with hyperkeratosis observed. "
             "Irregular cell arrangement and increased nuclear-cytoplasmic ratio noted. "
-            "Risk of malignant transformation is 517% over 10 years. "
+            "Risk of malignant transformation is 5-17% over 10 years. "
             "Immediate biopsy and histopathological confirmation is strongly recommended. "
             "Patient should avoid tobacco and alcohol during evaluation period."
         ),
@@ -150,15 +150,15 @@ def node_risk_score(state: State) -> dict:
   FINDINGS                                                   
   Classification : {cls:<42}
   Confidence     : {conf:<5.1f}%{'':<37}
-  Lesion Area    : {area_pct:<5.2f}% of frame (U-Net V8){'':<20}
+  Lesion Area    : {area_pct:<5.2f}% of frame (U-Net V9){'':<20}
   Risk Score     : {risk['score']}/10  [{risk['level']} RISK]{'':<33}
   Report Type    : {detail.upper():<43}
 
   CLASS PROBABILITIES                                        
 {prob_lines}
-  VISUAL LOCALIZATION (Grad-CAM + V8 U-Net)                  
-  Grad-CAM highlights DenseNet169 attention hotspots.        
-  V8 U-Net traces predicted lesion boundary & coverage.      
+  VISUAL LOCALIZATION (Grad-CAM + V9 U-Net)                  
+  Grad-CAM highlights ConvNeXt-Tiny V2 attention hotspots.        
+  V9 U-Net traces predicted lesion boundary & coverage.      
 
   CLINICAL DESCRIPTION                                       
 {desc_block}
@@ -247,3 +247,4 @@ def run_pipeline(image_bytes: bytes,
         "final_report":         result.get("final_report"),
         "error":                result.get("error"),
     }
+
