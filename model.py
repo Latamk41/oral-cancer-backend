@@ -158,24 +158,26 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
 
 def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
-    """Detects saturated toluidine-blue & purple-violet vital stains while rejecting silver spoons and shadows."""
+    """Detects both bright toluidine-blue and deep purple-violet vital stains while rejecting silver spoons and shadows."""
     h, w = orig_rgb.shape[:2]
     hsv = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2HSV)
 
-    blue_violet_stain = cv2.inRange(hsv, np.array([98, 105, 45]), np.array([166, 255, 225]))
+    # Allow full brightness up to V=255 for lit tongue lesions and S>=82 for feathered stain margins
+    blue_violet_stain = cv2.inRange(hsv, np.array([96, 82, 42]), np.array([166, 255, 255]))
 
+    # Strong blue/violet dominance over green rejects neutral silver spoons/retractors (where r  g  b)
     r, g, b = cv2.split(orig_rgb)
     ri, gi, bi = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
-    chroma_ok = (((bi - gi) >= 22) & (((ri + bi) // 2 - gi) >= 26)).astype(np.uint8) * 255
+    chroma_ok = (((bi - gi) >= 24) & (((ri + bi) // 2 - gi) >= 26)).astype(np.uint8) * 255
     stain = cv2.bitwise_and(blue_violet_stain, chroma_ok)
 
     border_mask = np.zeros((h, w), dtype=np.uint8)
-    y0, y1 = int(0.10 * h), int(0.72 * h)
+    y0, y1 = int(0.10 * h), int(0.75 * h)
     x0, x1 = int(0.15 * w), int(0.85 * w)
     border_mask[y0:y1, x0:x1] = 255
     stain_roi = cv2.bitwise_and(stain, border_mask)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_OPEN, kernel)
     stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_CLOSE, kernel)
     return (stain_roi > 0).astype(np.uint8)
@@ -401,5 +403,6 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames, candidates, best_frame
     _release_ram()
     return res
+
 
 
