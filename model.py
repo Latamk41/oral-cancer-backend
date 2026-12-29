@@ -152,18 +152,25 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
 
 def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
-    """Detects toluidine-blue / Lugol vital-stained mucosal lesions inside central oral cavity."""
+    """Detects toluidine-blue and deep purple-violet vital-stained lesions while rejecting metallic glare."""
     h, w = orig_rgb.shape[:2]
     hsv = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2HSV)
-    blue_stain = cv2.inRange(hsv, np.array([95, 75, 35]), np.array([142, 255, 255]))
+    # Cover both blue (95-140) and deep purple-violet (140-168) vital stains; cap V<=215 to exclude white/metal glare
+    blue_violet_stain = cv2.inRange(hsv, np.array([95, 65, 22]), np.array([168, 255, 215]))
 
+    # Also require blue channel to dominate green channel (b - g >= 12) so dark shadows/red mucosa aren't picked up
+    r, g, b = cv2.split(orig_rgb)
+    blue_dom = ((b.astype(np.int16) - g.astype(np.int16)) >= 12).astype(np.uint8) * 255
+    stain = cv2.bitwise_and(blue_violet_stain, blue_dom)
+
+    # Restrict to central oral cavity ROI (exclude outer surgical drapes/borders)
     border_mask = np.zeros((h, w), dtype=np.uint8)
-    y0, y1 = int(0.15 * h), int(0.85 * h)
+    y0, y1 = int(0.12 * h), int(0.85 * h)
     x0, x1 = int(0.15 * w), int(0.85 * w)
     border_mask[y0:y1, x0:x1] = 255
-    stain_roi = cv2.bitwise_and(blue_stain, border_mask)
+    stain_roi = cv2.bitwise_and(stain, border_mask)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_OPEN, kernel)
     stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_CLOSE, kernel)
     return (stain_roi > 0).astype(np.uint8)
@@ -174,9 +181,9 @@ def _segment_lesion(orig_rgb: np.ndarray, clahe_rgb: np.ndarray) -> tuple[np.nda
 
     # Check vital-stain first; if toluidine-blue lesion is present, skip U-Net to save RAM & time
     stain_mask = _detect_vital_stain_mask(orig_rgb)
-    if stain_mask.sum() >= int(0.004 * orig_w * orig_h):
+    if stain_mask.sum() >= int(0.0025 * orig_w * orig_h):
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(stain_mask, connectivity=8)
-        min_pixels = int(0.004 * orig_w * orig_h)
+        min_pixels = int(0.0025 * orig_w * orig_h)
         cleaned = np.zeros_like(stain_mask)
         for lbl in range(1, num_labels):
             if stats[lbl, cv2.CC_STAT_AREA] >= min_pixels:
@@ -388,3 +395,4 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames
     _release_ram()
     return best_res
+
