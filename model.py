@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-#  model.py  V9 Pretrained UNet + Vital-Stain Fusion + ConvNeXt-Tiny V2 (384px)
+#  model.py  V9 Pretrained UNet + Vital-Stain Fusion + ConvNeXt-Tiny V2 (Fast)
 # =============================================================================
 
 import io, os, gc, ctypes, base64, tempfile, cv2
@@ -19,18 +19,19 @@ UNET_V9_PATH = Path(
 )
 
 DEVICE = "cpu"
+torch.set_num_threads(1)
+
 DEFAULT_IMG_SIZE = 384
 UNET_SIZE = 320
 MAX_INPUT_SIDE = 512
 UNET_THRESHOLD = 0.56
-VIDEO_SAMPLE_FRAMES = 7
+VIDEO_SAMPLE_FRAMES = 5
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
 
 CLASS_NAMES = ["Benign", "Leukoplakia", "Normal", "OSCC"]
 CLASS_CALIBRATION = np.array([1.0, 1.45, 1.0, 2.10], dtype=np.float32)
-RISK_PRIORITY = {"OSCC": 4, "Leukoplakia": 3, "Benign": 2, "Normal": 1}
 
 RISK_CONFIG = {
     "Normal":      {"score": 1, "level": "LOW",    "urgency": "Routine follow-up in 12 months."},
@@ -130,10 +131,10 @@ def _resize_pad_square(rgb: np.ndarray, size: int) -> np.ndarray:
     return canvas
 
 
-def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.32) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.35) -> tuple[np.ndarray, tuple[int, int, int, int]]:
     h, w = rgb.shape[:2]
     ys, xs = np.where(binary_mask > 0)
-    if len(xs) < 25 or len(ys) < 25:
+    if len(xs) < 15 or len(ys) < 15:
         dx, dy = int(0.12 * w), int(0.12 * h)
         box = (dx, dy, w - dx, h - dy)
         return rgb[dy : h - dy, dx : w - dx], box
@@ -152,20 +153,17 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
 
 def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
-    """Detects saturated toluidine-blue & purple-violet vital stains while rejecting silver spoons/retractors and dark throat shadows."""
+    """Detects saturated toluidine-blue & purple-violet vital stains while rejecting silver spoons and shadows."""
     h, w = orig_rgb.shape[:2]
     hsv = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2HSV)
 
-    # High saturation (S >= 105) and value (V >= 45) strictly eliminate neutral grey/silver metallic spoons and dark shadows
     blue_violet_stain = cv2.inRange(hsv, np.array([98, 105, 45]), np.array([166, 255, 225]))
 
-    # Require strong blue/violet separation over green channel (silver spoons have r  g  b)
     r, g, b = cv2.split(orig_rgb)
     ri, gi, bi = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
     chroma_ok = (((bi - gi) >= 22) & (((ri + bi) // 2 - gi) >= 26)).astype(np.uint8) * 255
     stain = cv2.bitwise_and(blue_violet_stain, chroma_ok)
 
-    # Restrict to upper/mid oral cavity (exclude bottom lip/retractor handle below 0.72*h)
     border_mask = np.zeros((h, w), dtype=np.uint8)
     y0, y1 = int(0.10 * h), int(0.72 * h)
     x0, x1 = int(0.15 * w), int(0.85 * w)
@@ -219,11 +217,9 @@ def _segment_lesion(orig_rgb: np.ndarray, clahe_rgb: np.ndarray) -> tuple[np.nda
     tensor = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
     with torch.inference_mode():
-        p1 = torch.sigmoid(unet_model(tensor))
-        p2 = torch.flip(torch.sigmoid(unet_model(torch.flip(tensor, dims=[3]))), dims=[3])
-        probs = (0.5 * (p1 + p2)).squeeze().cpu().numpy()
+        probs = torch.sigmoid(unet_model(tensor)).squeeze().cpu().numpy()
 
-    del unet_model, tensor, p1, p2, arr, canvas, resized
+    del unet_model, tensor, arr, canvas, resized
     _release_ram()
 
     unpadded = probs[top : top + new_h, left : left + new_w]
@@ -267,23 +263,16 @@ def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], 
     arr = (sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     base_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
-    # Tight 88% inner crop focusing directly on lesion texture
-    m = int(img_size * 0.06)
-    zoom_sq = cv2.resize(sq[m:img_size-m, m:img_size-m], (img_size, img_size), interpolation=cv2.INTER_LINEAR)
-    z_arr = (zoom_sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
-    zoom_t = torch.from_numpy(z_arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
-
     logits_sum = torch.zeros(len(CLASS_NAMES), dtype=torch.float32)
     with torch.inference_mode():
-        for t in (base_t, torch.flip(base_t, dims=[3]), zoom_t, torch.flip(zoom_t, dims=[3])):
+        for t in (base_t, torch.flip(base_t, dims=[3])):
             logits_sum += clf_model(t).squeeze(0).cpu()
-    avg_logits = (logits_sum / 4.0) / 0.65
+    avg_logits = (logits_sum / 2.0) / 0.65
     raw_probs = torch.softmax(avg_logits, dim=0).numpy()
 
     cal_probs = raw_probs * CLASS_CALIBRATION
     cal_probs = cal_probs / cal_probs.sum()
     pred_idx = int(np.argmax(cal_probs))
-    del zoom_sq, z_arr, zoom_t
 
     with torch.inference_mode():
         feats = clf_model.forward_features(base_t)
@@ -340,7 +329,7 @@ def _predict_rgb(orig_rgb: np.ndarray) -> dict:
     clahe_rgb = _apply_clahe_rgb(orig_rgb)
 
     binary_mask, max_lesion_prob = _segment_lesion(orig_rgb, clahe_rgb)
-    roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.32)
+    roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.35)
     del clahe_rgb
     _release_ram()
 
@@ -383,20 +372,17 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
         return res
 
     frames = _extract_video_frames(file_bytes, max_frames=VIDEO_SAMPLE_FRAMES)
-    best_res = None
-    best_key = (-1, -1, -1.0)
-    for idx, frame in enumerate(frames):
-        if idx == 0 and len(frames) > 2:
-            continue
-        res = _predict_rgb(frame)
-        has_mask = 1 if res["lesion_area_pct"] > 0.2 else 0
-        key = (has_mask, RISK_PRIORITY.get(res["predicted_class"], 0), res["confidence"])
-        if key > best_key:
-            best_key = key
-            best_res = res
-    del frames
+    candidates = frames[1:] if len(frames) > 2 else frames
+    best_frame = candidates[0]
+    best_score = -1.0
+    for frame in candidates:
+        stain = _detect_vital_stain_mask(frame)
+        sharpness = float(cv2.Laplacian(cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY), cv2.CV_64F).var())
+        score = float(stain.sum()) * 10.0 + min(sharpness, 500.0)
+        if score > best_score:
+            best_score = score
+            best_frame = frame
+    res = _predict_rgb(best_frame)
+    del frames, candidates, best_frame
     _release_ram()
-    return best_res
-
-
-
+    return res
