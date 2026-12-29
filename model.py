@@ -181,17 +181,17 @@ def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
 def _segment_lesion(orig_rgb: np.ndarray, clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     orig_h, orig_w = clahe_rgb.shape[:2]
 
-    # Check vital-stain first; if toluidine-blue lesion is present, skip U-Net to save RAM & time
+    # Check vital-stain first; keep focal stained lesion even in wide video frames (>= 35 px)
     stain_mask = _detect_vital_stain_mask(orig_rgb)
-    if stain_mask.sum() >= int(0.0025 * orig_w * orig_h):
+    min_stain_px = max(35, int(0.0005 * orig_w * orig_h))
+    if stain_mask.sum() >= min_stain_px:
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(stain_mask, connectivity=8)
-        min_pixels = int(0.0025 * orig_w * orig_h)
         cleaned = np.zeros_like(stain_mask)
         for lbl in range(1, num_labels):
-            if stats[lbl, cv2.CC_STAT_AREA] >= min_pixels:
+            if stats[lbl, cv2.CC_STAT_AREA] >= min_stain_px:
                 cleaned[labels == lbl] = 1
         if cleaned.sum() > 0:
-            return cleaned, 0.88
+            return cleaned, 0.90
 
     uckpt = torch.load(UNET_V9_PATH, map_location=DEVICE, mmap=True, weights_only=False)
     unet_model = smp.Unet(
@@ -397,5 +397,6 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames
     _release_ram()
     return best_res
+
 
 
