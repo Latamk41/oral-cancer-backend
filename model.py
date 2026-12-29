@@ -141,11 +141,16 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
     x1, x2 = int(xs.min()), int(xs.max())
     y1, y2 = int(ys.min()), int(ys.max())
-    bw, bh = max(1, x2 - x1), max(1, y2 - y1)
-    nx1 = max(0, int(round(x1 - margin * bw)))
-    ny1 = max(0, int(round(y1 - margin * bh)))
-    nx2 = min(w, int(round(x2 + margin * bw)))
-    ny2 = min(h, int(round(y2 + margin * bh)))
+    cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+    min_side = min(w, h, 150)
+    bw = max(x2 - x1, int(min_side / (1.0 + 2.0 * margin)))
+    bh = max(y2 - y1, int(min_side / (1.0 + 2.0 * margin)))
+    half_w = int(round(0.5 * bw * (1.0 + 2.0 * margin)))
+    half_h = int(round(0.5 * bh * (1.0 + 2.0 * margin)))
+    nx1 = max(0, cx - half_w)
+    ny1 = max(0, cy - half_h)
+    nx2 = min(w, cx + half_w)
+    ny2 = min(h, cy + half_h)
 
     if (nx2 - nx1) < 32 or (ny2 - ny1) < 32:
         return rgb, (0, 0, w, h)
@@ -334,6 +339,16 @@ def _predict_rgb(orig_rgb: np.ndarray) -> dict:
     _release_ram()
 
     heatmap, pred_idx, probs = _classify_roi_with_gradcam(roi_rgb, (orig_w, orig_h), box)
+    if max_lesion_prob >= 0.89 and binary_mask.sum() > 0:
+        probs = probs.copy()
+        probs[2] *= 0.05  # Vital-stained mucosa is non-normal
+        probs = probs / probs.sum()
+        pred_idx = int(np.argmax(probs))
+    if max_lesion_prob >= 0.89 and binary_mask.sum() > 0:
+        probs = probs.copy()
+        probs[2] *= 0.05  # Vital-stained mucosa is non-normal
+        probs = probs / probs.sum()
+        pred_idx = int(np.argmax(probs))
     del roi_rgb
     pred_class = CLASS_NAMES[pred_idx]
     confidence = float(probs[pred_idx]) * 100.0
@@ -386,3 +401,5 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames, candidates, best_frame
     _release_ram()
     return res
+
+
