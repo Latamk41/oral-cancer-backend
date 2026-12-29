@@ -152,20 +152,22 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
 
 def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
-    """Detects toluidine-blue and deep purple-violet vital-stained lesions while rejecting metallic glare."""
+    """Detects saturated toluidine-blue & purple-violet vital stains while rejecting silver spoons/retractors and dark throat shadows."""
     h, w = orig_rgb.shape[:2]
     hsv = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2HSV)
-    # Cover both blue (95-140) and deep purple-violet (140-168) vital stains; cap V<=215 to exclude white/metal glare
-    blue_violet_stain = cv2.inRange(hsv, np.array([95, 65, 22]), np.array([168, 255, 215]))
 
-    # Also require blue channel to dominate green channel (b - g >= 12) so dark shadows/red mucosa aren't picked up
+    # High saturation (S >= 105) and value (V >= 45) strictly eliminate neutral grey/silver metallic spoons and dark shadows
+    blue_violet_stain = cv2.inRange(hsv, np.array([98, 105, 45]), np.array([166, 255, 225]))
+
+    # Require strong blue/violet separation over green channel (silver spoons have r  g  b)
     r, g, b = cv2.split(orig_rgb)
-    blue_dom = ((b.astype(np.int16) - g.astype(np.int16)) >= 12).astype(np.uint8) * 255
-    stain = cv2.bitwise_and(blue_violet_stain, blue_dom)
+    ri, gi, bi = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
+    chroma_ok = (((bi - gi) >= 22) & (((ri + bi) // 2 - gi) >= 26)).astype(np.uint8) * 255
+    stain = cv2.bitwise_and(blue_violet_stain, chroma_ok)
 
-    # Restrict to central oral cavity ROI (exclude outer surgical drapes/borders)
+    # Restrict to upper/mid oral cavity (exclude bottom lip/retractor handle below 0.72*h)
     border_mask = np.zeros((h, w), dtype=np.uint8)
-    y0, y1 = int(0.12 * h), int(0.85 * h)
+    y0, y1 = int(0.10 * h), int(0.72 * h)
     x0, x1 = int(0.15 * w), int(0.85 * w)
     border_mask[y0:y1, x0:x1] = 255
     stain_roi = cv2.bitwise_and(stain, border_mask)
@@ -242,7 +244,7 @@ def _segment_lesion(orig_rgb: np.ndarray, clahe_rgb: np.ndarray) -> tuple[np.nda
     for lbl in range(1, num_labels):
         area = stats[lbl, cv2.CC_STAT_AREA]
         cx, cy = centroids[lbl]
-        in_oral_center = (0.18 * orig_w <= cx <= 0.82 * orig_w) and (0.12 * orig_h <= cy <= 0.78 * orig_h)
+        in_oral_center = (0.20 * orig_w <= cx <= 0.80 * orig_w) and (0.12 * orig_h <= cy <= 0.68 * orig_h)
         if area >= min_pixels and in_oral_center:
             cleaned[labels == lbl] = 1
     return cleaned, max_prob
@@ -395,4 +397,5 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames
     _release_ram()
     return best_res
+
 
