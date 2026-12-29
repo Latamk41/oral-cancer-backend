@@ -1,5 +1,5 @@
 ﻿# =============================================================================
-#  model.py  V9 Pretrained UNet + ConvNeXt-Tiny V2 (All Images & Videos)
+#  model.py  V9 Pretrained UNet + Vital-Stain Fusion + ConvNeXt-Tiny V2 (384px)
 # =============================================================================
 
 import io, os, gc, ctypes, base64, tempfile, cv2
@@ -19,7 +19,7 @@ UNET_V9_PATH = Path(
 )
 
 DEVICE = "cpu"
-IMG_SIZE = 224
+DEFAULT_IMG_SIZE = 384
 UNET_SIZE = 320
 MAX_INPUT_SIDE = 512
 UNET_THRESHOLD = 0.56
@@ -121,7 +121,7 @@ def _resize_pad_square(rgb: np.ndarray, size: int) -> np.ndarray:
     scale = min(size / w, size / h)
     nw = max(1, min(size, round(w * scale)))
     nh = max(1, min(size, round(h * scale)))
-    resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+    resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_CUBIC)
 
     canvas = np.zeros((size, size, 3), dtype=np.uint8)
     top = (size - nh) // 2
@@ -130,11 +130,11 @@ def _resize_pad_square(rgb: np.ndarray, size: int) -> np.ndarray:
     return canvas
 
 
-def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.28) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.32) -> tuple[np.ndarray, tuple[int, int, int, int]]:
     h, w = rgb.shape[:2]
     ys, xs = np.where(binary_mask > 0)
     if len(xs) < 25 or len(ys) < 25:
-        dx, dy = int(0.10 * w), int(0.10 * h)
+        dx, dy = int(0.12 * w), int(0.12 * h)
         box = (dx, dy, w - dx, h - dy)
         return rgb[dy : h - dy, dx : w - dx], box
 
@@ -151,7 +151,39 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
     return rgb[ny1:ny2, nx1:nx2], (nx1, ny1, nx2, ny2)
 
 
-def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
+def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
+    """Detects toluidine-blue / Lugol vital-stained mucosal lesions inside central oral cavity."""
+    h, w = orig_rgb.shape[:2]
+    hsv = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2HSV)
+    blue_stain = cv2.inRange(hsv, np.array([95, 75, 35]), np.array([142, 255, 255]))
+
+    border_mask = np.zeros((h, w), dtype=np.uint8)
+    y0, y1 = int(0.15 * h), int(0.85 * h)
+    x0, x1 = int(0.15 * w), int(0.85 * w)
+    border_mask[y0:y1, x0:x1] = 255
+    stain_roi = cv2.bitwise_and(blue_stain, border_mask)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_OPEN, kernel)
+    stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_CLOSE, kernel)
+    return (stain_roi > 0).astype(np.uint8)
+
+
+def _segment_lesion(orig_rgb: np.ndarray, clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
+    orig_h, orig_w = clahe_rgb.shape[:2]
+
+    # Check vital-stain first; if toluidine-blue lesion is present, skip U-Net to save RAM & time
+    stain_mask = _detect_vital_stain_mask(orig_rgb)
+    if stain_mask.sum() >= int(0.004 * orig_w * orig_h):
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(stain_mask, connectivity=8)
+        min_pixels = int(0.004 * orig_w * orig_h)
+        cleaned = np.zeros_like(stain_mask)
+        for lbl in range(1, num_labels):
+            if stats[lbl, cv2.CC_STAT_AREA] >= min_pixels:
+                cleaned[labels == lbl] = 1
+        if cleaned.sum() > 0:
+            return cleaned, 0.88
+
     uckpt = torch.load(UNET_V9_PATH, map_location=DEVICE, mmap=True, weights_only=False)
     unet_model = smp.Unet(
         encoder_name=uckpt.get("encoder_name", "timm-mobilenetv3_large_100"),
@@ -164,7 +196,6 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     del uckpt
     _release_ram()
 
-    orig_h, orig_w = clahe_rgb.shape[:2]
     scale = min(UNET_SIZE / orig_w, UNET_SIZE / orig_h)
     new_w = max(1, min(UNET_SIZE, round(orig_w * scale)))
     new_h = max(1, min(UNET_SIZE, round(orig_h * scale)))
@@ -212,6 +243,7 @@ def _segment_lesion(clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
 
 def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], box: tuple[int, int, int, int]):
     cckpt = torch.load(CLF_V2_PATH, map_location=DEVICE, mmap=True, weights_only=False)
+    img_size = int(cckpt.get("img_size", DEFAULT_IMG_SIZE))
     clf_model = timm.create_model(
         cckpt.get("model_name", "convnext_tiny.fb_in22k_ft_in1k"),
         pretrained=False,
@@ -222,13 +254,13 @@ def _classify_roi_with_gradcam(roi_rgb: np.ndarray, full_size: tuple[int, int], 
     del cckpt
     _release_ram()
 
-    sq = _resize_pad_square(roi_rgb, IMG_SIZE)
+    sq = _resize_pad_square(roi_rgb, img_size)
     arr = (sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     base_t = torch.from_numpy(arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
     # Tight 88% inner crop focusing directly on lesion texture
-    m = int(IMG_SIZE * 0.06)
-    zoom_sq = cv2.resize(sq[m:IMG_SIZE-m, m:IMG_SIZE-m], (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_LINEAR)
+    m = int(img_size * 0.06)
+    zoom_sq = cv2.resize(sq[m:img_size-m, m:img_size-m], (img_size, img_size), interpolation=cv2.INTER_LINEAR)
     z_arr = (zoom_sq.astype(np.float32) / 255.0 - IMAGENET_MEAN) / IMAGENET_STD
     zoom_t = torch.from_numpy(z_arr.transpose(2, 0, 1)).unsqueeze(0).to(DEVICE)
 
@@ -298,8 +330,8 @@ def _predict_rgb(orig_rgb: np.ndarray) -> dict:
     orig_h, orig_w = orig_rgb.shape[:2]
     clahe_rgb = _apply_clahe_rgb(orig_rgb)
 
-    binary_mask, max_lesion_prob = _segment_lesion(clahe_rgb)
-    roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.28)
+    binary_mask, max_lesion_prob = _segment_lesion(orig_rgb, clahe_rgb)
+    roi_rgb, box = _crop_from_mask(clahe_rgb, binary_mask, margin=0.32)
     del clahe_rgb
     _release_ram()
 
@@ -345,7 +377,6 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     best_res = None
     best_key = (-1, -1, -1.0)
     for idx, frame in enumerate(frames):
-        # Skip the very first wide intro frame when later zoomed frames are available
         if idx == 0 and len(frames) > 2:
             continue
         res = _predict_rgb(frame)
@@ -357,5 +388,3 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames
     _release_ram()
     return best_res
-
-
