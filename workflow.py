@@ -17,6 +17,7 @@ class State(TypedDict):
     image_bytes:          bytes
     filename:             str
     patient_id:           str
+    precomputed_result:   Optional[dict]
 
     predicted_class:      Optional[str]
     confidence:           Optional[float]
@@ -37,6 +38,8 @@ class State(TypedDict):
 
 
 def node_preprocess(state: State) -> dict:
+    if state.get("precomputed_result") is not None:
+        return {"error": None}
     try:
         img = Image.open(io.BytesIO(state["image_bytes"])).convert("RGB")
         _ = img.size
@@ -49,7 +52,7 @@ def node_densenet(state: State) -> dict:
     if state.get("error"):
         return {}
     try:
-        result = predict(state["image_bytes"])
+        result = state.get("precomputed_result") or predict(state["image_bytes"])
         return {
             "predicted_class":  result["predicted_class"],
             "confidence":       result["confidence"],
@@ -141,32 +144,32 @@ def node_risk_score(state: State) -> dict:
 
     report = f"""
 
-         ORAL CANCER SCREENING REPORT                        
+         ORAL CANCER SCREENING REPORT
 
   Patient ID   : {patient_id:<44}
   File         : {filename:<44}
   Date         : {date_str:<44}
 
-  FINDINGS                                                   
+  FINDINGS
   Classification : {cls:<42}
   Confidence     : {conf:<5.1f}%{'':<37}
   Lesion Area    : {area_pct:<5.2f}% of frame (U-Net V9){'':<20}
   Risk Score     : {risk['score']}/10  [{risk['level']} RISK]{'':<33}
   Report Type    : {detail.upper():<43}
 
-  CLASS PROBABILITIES                                        
+  CLASS PROBABILITIES
 {prob_lines}
-  VISUAL LOCALIZATION (Grad-CAM + V9 U-Net)                  
-  Grad-CAM highlights ConvNeXt-Tiny V2 attention hotspots.        
-  V9 U-Net traces predicted lesion boundary & coverage.      
+  VISUAL LOCALIZATION (Grad-CAM + V9 U-Net)
+  Grad-CAM highlights ConvNeXt-Tiny V2 attention hotspots.
+  V9 U-Net traces predicted lesion boundary & coverage.
 
-  CLINICAL DESCRIPTION                                       
+  CLINICAL DESCRIPTION
 {desc_block}
 
-  RECOMMENDATION                                             
+  RECOMMENDATION
   {risk['urgency']:<60}
 
-    AI screening tool only. Clinical confirmation required. 
+    AI screening tool only. Clinical confirmation required.
 
 """
     return {
@@ -206,11 +209,13 @@ print(" LangGraph workflow compiled\n")
 
 def run_pipeline(image_bytes: bytes,
                  filename:    str = "image.jpg",
-                 patient_id:  str = "P001") -> dict:
+                 patient_id:  str = "P001",
+                 precomputed_result: Optional[dict] = None) -> dict:
     initial: State = {
         "image_bytes":          image_bytes,
         "filename":             filename,
         "patient_id":           patient_id,
+        "precomputed_result":   precomputed_result,
         "predicted_class":      None,
         "confidence":           None,
         "probabilities":        None,
@@ -247,5 +252,3 @@ def run_pipeline(image_bytes: bytes,
         "final_report":         result.get("final_report"),
         "error":                result.get("error"),
     }
-
-

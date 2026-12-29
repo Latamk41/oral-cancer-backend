@@ -5,7 +5,7 @@ from fastapi import FastAPI, File, UploadFile, Form
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
-app = FastAPI(title="Oral Cancer Detection API", version="2.3.0")
+app = FastAPI(title="Oral Cancer Detection API", version="2.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -78,19 +78,12 @@ async def analyse(
 
     if is_video:
         pred = mdl.predict(raw_bytes, is_video=True)
-        # Convert sampled keyframe overlay back into image bytes for LangGraph report node
-        import base64
-        keyframe_bytes = base64.b64decode(pred["segmentation_b64"])
-        orig_predict = mdl.predict
-        mdl.predict = lambda _: pred
-        try:
-            result = wf.run_pipeline(
-                image_bytes=keyframe_bytes,
-                filename=fname,
-                patient_id=patient_id,
-            )
-        finally:
-            mdl.predict = orig_predict
+        result = wf.run_pipeline(
+            image_bytes=b"",
+            filename=fname,
+            patient_id=patient_id,
+            precomputed_result=pred,
+        )
     else:
         result = wf.run_pipeline(
             image_bytes=raw_bytes,
