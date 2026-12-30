@@ -158,17 +158,17 @@ def _crop_from_mask(rgb: np.ndarray, binary_mask: np.ndarray, margin: float = 0.
 
 
 def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
-    """Detects both bright toluidine-blue and deep purple-violet vital stains while rejecting silver spoons and shadows."""
+    """Detects full toluidine-blue & purple-violet vital stains while rejecting neutral silver retractors."""
     h, w = orig_rgb.shape[:2]
     hsv = cv2.cvtColor(orig_rgb, cv2.COLOR_RGB2HSV)
 
-    # Allow full brightness up to V=255 for lit tongue lesions and S>=82 for feathered stain margins
-    blue_violet_stain = cv2.inRange(hsv, np.array([96, 82, 42]), np.array([166, 255, 255]))
+    # Cover full cobalt/cyan-blue to purple-violet dye range (H: 85-168) even when blended over pink mucosa (S >= 45)
+    blue_violet_stain = cv2.inRange(hsv, np.array([85, 45, 35]), np.array([168, 255, 255]))
 
-    # Strong blue/violet dominance over green rejects neutral silver spoons/retractors (where r  g  b)
+    # Silver retractors have nearly equal R, G, B (|B - G| <= 6); blue/violet stain has B clearly above G (>= 10)
     r, g, b = cv2.split(orig_rgb)
     ri, gi, bi = r.astype(np.int16), g.astype(np.int16), b.astype(np.int16)
-    chroma_ok = (((bi - gi) >= 24) & (((ri + bi) // 2 - gi) >= 26)).astype(np.uint8) * 255
+    chroma_ok = (((bi - gi) >= 10) & (((ri + bi) // 2 - gi) >= 12)).astype(np.uint8) * 255
     stain = cv2.bitwise_and(blue_violet_stain, chroma_ok)
 
     border_mask = np.zeros((h, w), dtype=np.uint8)
@@ -177,11 +177,11 @@ def _detect_vital_stain_mask(orig_rgb: np.ndarray) -> np.ndarray:
     border_mask[y0:y1, x0:x1] = 255
     stain_roi = cv2.bitwise_and(stain, border_mask)
 
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-    stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_OPEN, kernel)
-    stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_CLOSE, kernel)
+    open_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    close_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+    stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_OPEN, open_k)
+    stain_roi = cv2.morphologyEx(stain_roi, cv2.MORPH_CLOSE, close_k)
     return (stain_roi > 0).astype(np.uint8)
-
 
 def _segment_lesion(orig_rgb: np.ndarray, clahe_rgb: np.ndarray) -> tuple[np.ndarray, float]:
     orig_h, orig_w = clahe_rgb.shape[:2]
@@ -323,7 +323,7 @@ def _encode_overlay(orig_rgb: np.ndarray, heatmap: np.ndarray, binary_mask: np.n
     m3 = binary_mask[..., None].astype(np.float32)
     seg_ov = ((1.0 - 0.38 * m3) * img_np + (0.38 * m3) * tint).astype(np.uint8)
     c_seg, _ = cv2.findContours(binary_mask * 255, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(seg_ov, c_seg, -1, (0, 229, 255), 2)
+    cv2.drawContours(seg_ov, c_seg, -1, (0, 229, 255), 3)
     _, buf_s = cv2.imencode(".jpg", cv2.cvtColor(seg_ov, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 88])
     seg_b64 = base64.b64encode(buf_s.tobytes()).decode("utf-8")
     del tint, m3, seg_ov, buf_s, img_np
@@ -403,6 +403,7 @@ def predict(file_bytes: bytes, is_video: bool = False) -> dict:
     del frames, candidates, best_frame
     _release_ram()
     return res
+
 
 
 
